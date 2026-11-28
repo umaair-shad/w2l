@@ -1,4 +1,6 @@
+import sharp from 'sharp';
 import { handleWhatsAppMessage } from './whatsapp/agentGateway.js';
+import { terminateOcrWorker } from './ai/receiptOcr.js';
 import { getDashboardKpis } from './ledger/engine.js';
 import { seedDatabase } from './db/seed.js';
 import { config } from './config.js';
@@ -102,6 +104,64 @@ async function runTestSuite() {
 
   // Clean up +5000 test tx
   await send('undo');
+
+  // 8. Receipt OCR Tests: Clear Receipt vs. Blurry Receipt
+  const receiptSvg = `
+    <svg width="800" height="500" xmlns="http://www.w3.org/2000/svg">
+      <rect width="100%" height="100%" fill="#ffffff"/>
+      <text x="60" y="90" font-family="Arial, sans-serif" font-size="42" font-weight="bold" fill="#000000">SHELL PETROL STATION</text>
+      <text x="60" y="150" font-family="Arial, sans-serif" font-size="28" fill="#111111">Date: 28-11-2026   Cash Receipt</text>
+      <text x="60" y="230" font-family="Arial, sans-serif" font-size="30" fill="#111111">Super Petrol Fuel 15L       Rs 3,450</text>
+      <line x1="60" y1="280" x2="740" y2="280" stroke="#000000" stroke-width="3"/>
+      <text x="60" y="350" font-family="Arial, sans-serif" font-size="40" font-weight="bold" fill="#000000">Grand Total: Rs 3,450</text>
+      <text x="60" y="420" font-family="Arial, sans-serif" font-size="24" fill="#222222">Thank you for visiting</text>
+    </svg>
+  `;
+
+  const clearPng = await sharp(Buffer.from(receiptSvg)).png().toBuffer();
+  const blurryPng = await sharp(clearPng).blur(12).png().toBuffer();
+
+  const rBlurry = await handleWhatsAppMessage({
+    message_id: 'test_img_blurry',
+    timestamp: Date.now(),
+    sender: { user_id: 'test_user_001', display_name: 'Shopkeeper' },
+    type: 'image',
+    content: {
+      text: '',
+      mime_type: 'image/png',
+      media_base64: blurryPng.toString('base64'),
+    },
+  });
+  assert(
+    'Blurry receipt image is rejected with rescan prompt',
+    rBlurry.status === 'clarification_needed' && /blurry|rescan/i.test(rBlurry.reply.text),
+    rBlurry.reply.text.slice(0, 120)
+  );
+
+  const rClear = await handleWhatsAppMessage({
+    message_id: 'test_img_clear',
+    timestamp: Date.now(),
+    sender: { user_id: 'test_user_001', display_name: 'Shopkeeper' },
+    type: 'image',
+    content: {
+      text: '',
+      mime_type: 'image/png',
+      media_base64: clearPng.toString('base64'),
+    },
+  });
+  assert(
+    'Clear receipt image OCR extracts Rs 3,450 + Shell Petrol + Utilities',
+    rClear.status === 'success' &&
+      rClear.reply.text.includes('3,450') &&
+      rClear.reply.text.includes('Utilities') &&
+      rClear.reply.text.includes('Receipt Scanned'),
+    rClear.reply.text.slice(0, 160)
+  );
+  if (rClear.status === 'success') {
+    await send('undo'); // clean up test receipt tx
+  }
+
+  await terminateOcrWorker();
 
   const kpis = getDashboardKpis();
   console.log('\n====================================================');

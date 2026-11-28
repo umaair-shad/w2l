@@ -12,6 +12,7 @@ build/
 .env
 .env.local
 data/*.sqlite*
+*.traineddata
 data/uploads/*
 !data/uploads/.gitkeep
 !data/uploads/receipts/.gitkeep

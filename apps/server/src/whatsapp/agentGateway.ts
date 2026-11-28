@@ -1,5 +1,7 @@
+import crypto from 'crypto';
 import { getDb } from '../db/connection.js';
 import { parseWithGemini } from '../ai/gemini.js';
+import { analyzeReceiptImage } from '../ai/receiptOcr.js';
 import type { QueryType } from '../ai/zeroAiEngine.js';
 import {
   findPartiesByName,
@@ -477,6 +479,75 @@ export async function handleWhatsAppMessage(inbound: WhatsAppAgentInbound): Prom
 
   // 2. Load known parties dynamically from DB for Zero-AI fuzzy matching
   const knownParties = getAllParties().map((p) => p.name);
+
+  // 2B. Handle Receipt / Bill Image Uploads with Free Local OCR + Blur Detection
+  if (inbound.type === 'image' && inbound.content.media_base64) {
+    const ocr = await analyzeReceiptImage(inbound.content.media_base64, inbound.content.mime_type);
+
+    if (!ocr.ok) {
+      return {
+        status: 'clarification_needed',
+        reply: {
+          text: `${ocr.userMessage || '⚠️ Receipt image was unclear. Please rescan and resend.'}${MENU_FOOTER}`,
+          requires_action: true,
+        },
+      };
+    }
+
+    // Feed OCR text + optional user caption into Zero-AI classifier to detect category/payment/type
+    const combinedText = [inbound.content.text, ocr.vendorName, ocr.rawText].filter(Boolean).join(' ');
+    const classified = await parseWithGemini({ text: combinedText }, { knownParties });
+
+    const amount = ocr.extractedTotal!;
+    const txType = classified.type === 'INCOME' ? 'INCOME' : 'EXPENSE';
+    const category = classified.category && classified.category !== 'Sales' ? classified.category : 'Misc';
+    const paymentMethod = classified.payment_method || 'CASH';
+    const vendorLabel = ocr.vendorName || classified.party_name || 'Receipt Vendor';
+
+    const tx = recordLedgerTransaction({
+      type: txType,
+      amount,
+      category,
+      payment_method: paymentMethod,
+      description: `Receipt Scan: ${vendorLabel} (${category})`,
+      source_channel: 'WHATSAPP_IMAGE',
+      raw_input: (ocr.rawText || '').slice(0, 500),
+    });
+
+    // Save receipt metadata into receipts table
+    try {
+      db.prepare(`
+        INSERT INTO receipts (id, transaction_id, file_path, file_hash, ocr_raw_text, extracted_total)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        'rcpt_' + crypto.randomUUID(),
+        tx.txId,
+        ocr.filePath || '',
+        ocr.fileHash || '',
+        ocr.rawText || '',
+        amount
+      );
+    } catch (err) {
+      console.warn('⚠️ Could not save receipt metadata row:', err);
+    }
+
+    return {
+      status: 'success',
+      reply: {
+        text:
+          `📸 *Receipt Scanned & Recorded!*\n\n` +
+          `• *Vendor:* ${vendorLabel}\n` +
+          `• *Amount:* *${curr} ${amount.toLocaleString()}*\n` +
+          `• *Category:* ${category}\n` +
+          `• *Payment:* ${paymentMethod}\n` +
+          `• *OCR Quality:* ${ocr.confidence}% confidence (Sharpness: ${ocr.sharpnessScore})\n` +
+          `• *Tx ID:* #${tx.txId.substring(0, 8)}\n\n` +
+          `Your live dashboard has been updated. _Reply *undo* to reverse or *0* for menu._`,
+        requires_action: false,
+      },
+      recorded_transaction: tx,
+    };
+  }
 
   // 3. Parse incoming message with Zero-AI Engine (instant, free) or Gemini hybrid fallback
   const extracted = await parseWithGemini(
