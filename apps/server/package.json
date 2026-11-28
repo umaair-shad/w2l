@@ -6,6 +6,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "test:agent": "tsx src/test-agent.ts",
+    "seed:mock": "tsx src/db/seedMockData.ts",
     "start": "node dist/index.js"
   },
   "dependencies": {

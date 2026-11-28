@@ -49,34 +49,42 @@ export function recordLedgerTransaction(params: CreateTransactionParams) {
     creditAccountId = 'acc_ap';
   }
 
-  // 2. Insert into transactions table
-  const insertTx = db.prepare(`
-    INSERT INTO transactions (id, date, description, source_channel, raw_input, status)
-    VALUES (?, ?, ?, ?, ?, 'POSTED')
-  `);
-  insertTx.run(txId, txDate, params.description, params.source_channel, params.raw_input || '');
+  // 2-4. Execute double-entry insert & party balance update atomically
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const insertTx = db.prepare(`
+      INSERT INTO transactions (id, date, description, source_channel, raw_input, status)
+      VALUES (?, ?, ?, ?, ?, 'POSTED')
+    `);
+    insertTx.run(txId, txDate, params.description, params.source_channel, params.raw_input || '');
 
-  // 3. Insert paired balanced double-entry lines
-  const insertEntry = db.prepare(`
-    INSERT INTO ledger_entries (id, transaction_id, account_id, party_id, debit, credit, memo)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
+    const insertEntry = db.prepare(`
+      INSERT INTO ledger_entries (id, transaction_id, account_id, party_id, debit, credit, memo)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
 
-  // Debit Entry
-  insertEntry.run('ent_' + crypto.randomUUID(), txId, debitAccountId, params.party_id || null, params.amount, 0.0, params.description);
-  // Credit Entry
-  insertEntry.run('ent_' + crypto.randomUUID(), txId, creditAccountId, params.party_id || null, 0.0, params.amount, params.description);
+    // Debit Entry
+    insertEntry.run('ent_' + crypto.randomUUID(), txId, debitAccountId, params.party_id || null, params.amount, 0.0, params.description);
+    // Credit Entry
+    insertEntry.run('ent_' + crypto.randomUUID(), txId, creditAccountId, params.party_id || null, 0.0, params.amount, params.description);
 
-  // 4. Update Party Balance if party attached
-  if (params.party_id) {
-    let balanceDelta = 0;
-    if (params.type === 'CREDIT_SALE') balanceDelta = params.amount; // they owe more
-    else if (params.type === 'INCOME') balanceDelta = -params.amount; // they paid their debt
-    else if (params.type === 'EXPENSE') balanceDelta = -params.amount;
+    // Update Party Balance if party attached
+    if (params.party_id) {
+      let balanceDelta = 0;
+      if (params.type === 'CREDIT_SALE') balanceDelta = params.amount; // they owe more
+      else if (params.type === 'CREDIT_PURCHASE') balanceDelta = -params.amount; // we owe them more
+      else if (params.type === 'INCOME') balanceDelta = -params.amount; // they paid their debt
+      else if (params.type === 'EXPENSE') balanceDelta = -params.amount;
 
-    if (balanceDelta !== 0) {
-      db.prepare('UPDATE parties SET current_balance = current_balance + ? WHERE id = ?').run(balanceDelta, params.party_id);
+      if (balanceDelta !== 0) {
+        db.prepare('UPDATE parties SET current_balance = current_balance + ? WHERE id = ?').run(balanceDelta, params.party_id);
+      }
     }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 
   return { txId, amount: params.amount, description: params.description, date: txDate };
@@ -231,4 +239,197 @@ export function getRecentTransactions(limit = 10) {
     ORDER BY t.date DESC
     LIMIT ?
   `).all(limit);
+}
+
+export function getTodaySummary() {
+  const db = getDb();
+  const todayPrefix = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+
+  const revRow = db.prepare(`
+    SELECT COALESCE(SUM(le.credit), 0) as total, COUNT(DISTINCT t.id) as count
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    JOIN accounts acc ON le.account_id = acc.id
+    WHERE acc.type = 'REVENUE' AND t.status = 'POSTED' AND substr(t.date, 1, 10) = ?
+  `).get(todayPrefix) as { total: number; count: number };
+
+  const expRow = db.prepare(`
+    SELECT COALESCE(SUM(le.debit), 0) as total, COUNT(DISTINCT t.id) as count
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    JOIN accounts acc ON le.account_id = acc.id
+    WHERE acc.type = 'EXPENSE' AND t.status = 'POSTED' AND substr(t.date, 1, 10) = ?
+  `).get(todayPrefix) as { total: number; count: number };
+
+  const cashRow = db.prepare(`
+    SELECT COALESCE(SUM(le.debit - le.credit), 0) as net
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    WHERE le.account_id = 'acc_cash' AND t.status = 'POSTED' AND substr(t.date, 1, 10) = ?
+  `).get(todayPrefix) as { net: number };
+
+  const bankRow = db.prepare(`
+    SELECT COALESCE(SUM(le.debit - le.credit), 0) as net
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    WHERE le.account_id = 'acc_bank' AND t.status = 'POSTED' AND substr(t.date, 1, 10) = ?
+  `).get(todayPrefix) as { net: number };
+
+  const sales = revRow.total || 0;
+  const expenses = expRow.total || 0;
+
+  return {
+    date: todayPrefix,
+    sales,
+    sales_count: revRow.count || 0,
+    expenses,
+    expenses_count: expRow.count || 0,
+    net_profit: sales - expenses,
+    net_cash: cashRow.net || 0,
+    net_bank: bankRow.net || 0,
+  };
+}
+
+export function getMonthlySummary() {
+  const db = getDb();
+  const monthPrefix = new Date().toISOString().slice(0, 7); // YYYY-MM
+
+  const revRow = db.prepare(`
+    SELECT COALESCE(SUM(le.credit), 0) as total, COUNT(DISTINCT t.id) as count
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    JOIN accounts acc ON le.account_id = acc.id
+    WHERE acc.type = 'REVENUE' AND t.status = 'POSTED' AND substr(t.date, 1, 7) = ?
+  `).get(monthPrefix) as { total: number; count: number };
+
+  const expRow = db.prepare(`
+    SELECT COALESCE(SUM(le.debit), 0) as total, COUNT(DISTINCT t.id) as count
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    JOIN accounts acc ON le.account_id = acc.id
+    WHERE acc.type = 'EXPENSE' AND t.status = 'POSTED' AND substr(t.date, 1, 7) = ?
+  `).get(monthPrefix) as { total: number; count: number };
+
+  const topExp = db.prepare(`
+    SELECT acc.name as category, COALESCE(SUM(le.debit), 0) as total
+    FROM ledger_entries le
+    JOIN transactions t ON le.transaction_id = t.id
+    JOIN accounts acc ON le.account_id = acc.id
+    WHERE acc.type = 'EXPENSE' AND t.status = 'POSTED' AND substr(t.date, 1, 7) = ?
+    GROUP BY acc.name
+    ORDER BY total DESC
+    LIMIT 1
+  `).get(monthPrefix) as { category: string; total: number } | undefined;
+
+  const sales = revRow.total || 0;
+  const expenses = expRow.total || 0;
+
+  return {
+    month: monthPrefix,
+    sales,
+    sales_count: revRow.count || 0,
+    expenses,
+    expenses_count: expRow.count || 0,
+    net_profit: sales - expenses,
+    top_expense_category: topExp ? topExp.category.replace(' Expense', '') : 'None',
+    top_expense_amount: topExp?.total || 0,
+  };
+}
+
+export function getPendingInvoices() {
+  const db = getDb();
+  return db.prepare(`
+    SELECT
+      inv.id,
+      inv.invoice_number,
+      p.name as client,
+      p.tag as client_tag,
+      inv.service_description,
+      inv.amount,
+      inv.status,
+      inv.due_date
+    FROM invoices inv
+    JOIN parties p ON inv.party_id = p.id
+    WHERE inv.status IN ('PENDING', 'OVERDUE')
+    ORDER BY inv.due_date ASC
+  `).all() as Array<{
+    id: string;
+    invoice_number: string;
+    client: string;
+    client_tag?: string;
+    service_description: string;
+    amount: number;
+    status: string;
+    due_date: string;
+  }>;
+}
+
+export function getCashAndBankBalances() {
+  const db = getDb();
+  const cashRow = db.prepare(`
+    SELECT COALESCE(SUM(debit - credit), 0) as balance
+    FROM ledger_entries
+    WHERE account_id = 'acc_cash'
+  `).get() as { balance: number };
+
+  const bankRow = db.prepare(`
+    SELECT COALESCE(SUM(debit - credit), 0) as balance
+    FROM ledger_entries
+    WHERE account_id = 'acc_bank'
+  `).get() as { balance: number };
+
+  return {
+    cash: cashRow.balance || 0,
+    bank: bankRow.balance || 0,
+    total_liquid: (cashRow.balance || 0) + (bankRow.balance || 0),
+  };
+}
+
+export function undoLastTransaction() {
+  const db = getDb();
+  const lastTx = db.prepare(`
+    SELECT id, description, date
+    FROM transactions
+    WHERE status = 'POSTED'
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT 1
+  `).get() as { id: string; description: string; date: string } | undefined;
+
+  if (!lastTx) return null;
+
+  const entries = db.prepare(`
+    SELECT account_id, party_id, debit, credit
+    FROM ledger_entries
+    WHERE transaction_id = ?
+  `).all(lastTx.id) as Array<{ account_id: string; party_id: string | null; debit: number; credit: number }>;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Reverse party balance if a party was linked
+    const partyEntry = entries.find((e) => e.party_id);
+    if (partyEntry?.party_id) {
+      const amount = Math.max(partyEntry.debit, partyEntry.credit);
+      const hasArDebit = entries.some((e) => e.account_id === 'acc_ar' && e.debit > 0);
+      const hasApCredit = entries.some((e) => e.account_id === 'acc_ap' && e.credit > 0);
+      const hasRevCredit = entries.some((e) => e.account_id === 'acc_sales' || e.account_id === 'acc_services');
+
+      let reverseDelta = 0;
+      if (hasArDebit) reverseDelta = -amount; // undo CREDIT_SALE
+      else if (hasApCredit) reverseDelta = amount; // undo CREDIT_PURCHASE
+      else if (hasRevCredit) reverseDelta = amount; // undo INCOME
+      else reverseDelta = amount; // undo EXPENSE
+
+      if (reverseDelta !== 0) {
+        db.prepare('UPDATE parties SET current_balance = current_balance + ? WHERE id = ?').run(reverseDelta, partyEntry.party_id);
+      }
+    }
+
+    db.prepare('DELETE FROM transactions WHERE id = ?').run(lastTx.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return lastTx;
 }

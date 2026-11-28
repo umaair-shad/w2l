@@ -1,24 +1,29 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { config } from '../config.js';
+import { parseWithZeroAi, type ExtractedFinancialIntent } from './zeroAiEngine.js';
 
-export interface ExtractedFinancialIntent {
-  intent: 'TRANSACTION' | 'QUESTION' | 'CLARIFICATION' | 'GREETING';
-  type?: 'INCOME' | 'EXPENSE' | 'TRANSFER' | 'CREDIT_SALE' | 'CREDIT_PURCHASE';
-  amount?: number;
-  category?: string;
-  party_name?: string;
-  payment_method?: 'CASH' | 'BANK' | 'CREDIT_UDHAR';
-  notes?: string;
-  question_query?: string;
-  confidence: number;
-}
+export type { ExtractedFinancialIntent } from './zeroAiEngine.js';
 
 export async function parseWithGemini(
   input: { text?: string; audioBase64?: string; mimeType?: string; imageBase64?: string },
   context: { knownParties?: string[] } = {}
 ): Promise<ExtractedFinancialIntent> {
-  // If user provided a Gemini API Key, use Google Generative AI
-  if (config.geminiApiKey) {
+  // Fast-path: Zero-AI Deterministic NLP Engine runs first for text messages (0ms latency, $0 cost)
+  const hasRealGeminiKey =
+    Boolean(config.geminiApiKey) &&
+    !config.geminiApiKey.toLowerCase().includes('your_free') &&
+    !config.geminiApiKey.toLowerCase().includes('placeholder');
+
+  if (!hasRealGeminiKey || (!input.audioBase64 && !input.imageBase64)) {
+    const zeroAiResult = parseWithZeroAi(input.text || '', context);
+    // If Zero-AI is confident or no Gemini key is configured, return immediately
+    if (!hasRealGeminiKey || zeroAiResult.confidence >= 0.85) {
+      return zeroAiResult;
+    }
+  }
+
+  // Optional Multimodal / Low-Confidence Hybrid Fallback to Gemini (only if real API key is set)
+  if (hasRealGeminiKey) {
     try {
       const genAI = new GoogleGenerativeAI(config.geminiApiKey);
       const model = genAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
@@ -80,104 +85,9 @@ No additional markdown or text outside the JSON.`;
       return JSON.parse(cleanJson);
     } catch (err: any) {
       const summary = err?.status === 503 ? '503 Service Unavailable (Model Busy)' : (err?.message?.substring(0, 90) || 'Timeout');
-      console.warn(`⚡ Gemini API transient notice (${summary}) — Instant Deterministic NLP Engine active.`);
+      console.warn(`⚡ Gemini API transient notice (${summary}) — Zero-AI Engine active.`);
     }
   }
 
-  // High-precision Deterministic NLP Engine (Fallback / Zero-Config mode)
-  return parseWithDeterministicNlp(input.text || '');
-}
-
-function parseWithDeterministicNlp(text: string): ExtractedFinancialIntent {
-  const lower = text.toLowerCase().trim();
-
-  // 1. Check for Greetings
-  if (/^(hi|hello|salam|assalam|hey|adaab)/i.test(lower)) {
-    return {
-      intent: 'GREETING',
-      confidence: 0.99,
-    };
-  }
-
-  // 2. Check for Financial Questions
-  if (lower.includes('balance') || lower.includes('profit') || lower.includes('munafa') || lower.includes('summary') || lower.includes('kitna') || lower.includes('kitne')) {
-    let partyMatch: string | undefined;
-    const words = text.split(/\s+/);
-    for (const w of words) {
-      if (['bilal', 'ali', 'pixel', 'nova', 'ahmed'].includes(w.toLowerCase())) {
-        partyMatch = w;
-        break;
-      }
-    }
-    return {
-      intent: 'QUESTION',
-      party_name: partyMatch,
-      question_query: text,
-      confidence: 0.95,
-    };
-  }
-
-  // 3. Extract Amount
-  // Matches e.g. "5000", "5,000", "5k", "Rs 500", "$200"
-  let amount = 0;
-  const kMatch = lower.match(/(\d+(?:\.\d+)?)\s*k\b/i);
-  if (kMatch) {
-    amount = parseFloat(kMatch[1]) * 1000;
-  } else {
-    const numMatch = lower.match(/(?:rs\.?|\$)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)/i);
-    if (numMatch) {
-      amount = parseFloat(numMatch[1].replace(/,/g, ''));
-    }
-  }
-
-  // 4. Identify Parties
-  let partyName: string | undefined;
-  const partyKeywords = ['bilal', 'ali', 'hassan', 'nasir', 'pixel', 'nova', 'bluetech', 'ahmed'];
-  for (const p of partyKeywords) {
-    if (lower.includes(p)) {
-      partyName = p.charAt(0).toUpperCase() + p.slice(1);
-      break;
-    }
-  }
-
-  // 5. Determine Transaction Type & Category
-  let type: 'INCOME' | 'EXPENSE' | 'CREDIT_SALE' | 'CREDIT_PURCHASE' = 'EXPENSE';
-  let category = 'Misc';
-  let paymentMethod: 'CASH' | 'BANK' | 'CREDIT_UDHAR' = 'CASH';
-
-  if (lower.includes('received') || lower.includes('sale') || lower.includes('income') || lower.includes('aamdani') || lower.includes('mile') || lower.includes('recieved')) {
-    type = 'INCOME';
-    category = 'Sales';
-  } else if (lower.includes('udhar') || lower.includes('credit')) {
-    type = lower.includes('diya') || lower.includes('gave') ? 'CREDIT_SALE' : 'CREDIT_PURCHASE';
-    paymentMethod = 'CREDIT_UDHAR';
-  } else {
-    type = 'EXPENSE';
-    if (lower.includes('petrol') || lower.includes('fuel') || lower.includes('bill') || lower.includes('electric') || lower.includes('bijli')) {
-      category = 'Utilities';
-    } else if (lower.includes('software') || lower.includes('figma') || lower.includes('cloud') || lower.includes('hosting')) {
-      category = 'Software';
-    } else if (lower.includes('ads') || lower.includes('marketing') || lower.includes('google')) {
-      category = 'Marketing';
-    } else if (lower.includes('developer') || lower.includes('freelancer') || lower.includes('salary') || lower.includes('courier')) {
-      category = 'Contractors';
-    } else if (lower.includes('food') || lower.includes('tea') || lower.includes('chai') || lower.includes('lunch')) {
-      category = 'Entertainment';
-    }
-  }
-
-  if (lower.includes('bank') || lower.includes('online') || lower.includes('transfer')) {
-    paymentMethod = 'BANK';
-  }
-
-  return {
-    intent: 'TRANSACTION',
-    type,
-    amount: amount || 0,
-    category,
-    party_name: partyName,
-    payment_method: paymentMethod,
-    notes: text,
-    confidence: 0.9,
-  };
+  return parseWithZeroAi(input.text || '', context);
 }
